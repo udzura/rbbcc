@@ -67,18 +67,21 @@ module RbBCC
                   const char *text, unsigned int flags, const char *cflags[],
                   int ncflags, int allow_rlimit,
                   const char *dev_name)'
-      extern 'int bcc_func_load(
+      attach_type_arg = libbcc_version_gteq?("0.25.0") ? ", int attach_type" : ""
+      extern "int bcc_func_load(
                   void *program, int prog_type, const char *name,
                   const struct bpf_insn *insns, int prog_len,
                   const char *license, unsigned int kern_version,
                   int log_level, char *log_buf, unsigned int log_buf_size,
-                  const char *dev_name)'
+                  const char *dev_name#{attach_type_arg})"
       def self.do_bpf_module_create_c_from_string(text, flags, cflags, ncflags, allow_limit, dev_name)
         bpf_module_create_c_from_string(text, flags, cflags, ncflags, allow_limit, dev_name)
       end
 
       def self.do_bcc_func_load(mod, prog_type, name, insns, len, license, kver, loglv, buf, buf_size, device)
-        bcc_func_load(mod, prog_type, name, insns, len, license, kver, loglv, buf, buf_size, device)
+        args = [mod, prog_type, name, insns, len, license, kver, loglv, buf, buf_size, device]
+        args << -1 if libbcc_version_gteq?("0.25.0")
+        bcc_func_load(*args)
       end
     else
       extern 'void * bpf_module_create_c_from_string(
@@ -114,6 +117,7 @@ module RbBCC
     extern 'int bpf_attach_tracepoint(int progfd, char *tp_category, char *tp_name)'
     extern 'int bpf_detach_tracepoint(char *tp_category, char *tp_name)'
     extern 'int bpf_attach_raw_tracepoint(int progfd, char *tp_name)'
+    extern 'int bpf_attach_kfunc(int progfd)'
     extern 'int bpf_attach_lsm(int progfd)'
     extern 'int bpf_open_perf_event(unsigned int, unsigned long, int, int)'
     extern 'int bpf_close_perf_event_fd(int)'

@@ -41,6 +41,17 @@ RbBCC::BCC.new(text: code).trace_print
 
 See examples (both in rbbcc and BCC)
 
+### Automatic attachment
+
+`RbBCC::BCC.new` attaches BPF functions whose names start with `kprobe__`,
+`kretprobe__`, `tracepoint__`, `raw_tracepoint__`, `kfunc__`, `kretfunc__`, or `lsm__`.
+
+Use BCC's `KFUNC_PROBE(vfs_read)` and `KRETFUNC_PROBE(vfs_read)` macros to
+trace entry and return on kernels with BTF and BPF trampoline support.
+With libbcc 0.28 and later, these macros generate `kfunc__vmlinux__vfs_read`
+and `kretfunc__vmlinux__vfs_read`. For a kernel module, use
+`MODULE_KFUNC_PROBE(module, function)` or `MODULE_KRETFUNC_PROBE(module, function)`.
+
 `RbBCC::BCC.get_kprobe_functions` lists traceable functions separately.
 Its pattern must match the whole symbol name, so use `/vfs_.*/` for a prefix search.
 It returns `nil` when no functions match.
