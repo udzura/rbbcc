@@ -11,6 +11,9 @@ module RbBCC
     "__x32_compat_sys_",
     "__ia32_compat_sys_",
     "__arm64_sys_",
+    "__s390x_sys_",
+    "__s390_sys_",
+    "__riscv_sys_",
   ]
   DEBUGFS = "/sys/kernel/debug"
   TRACEFS = File.exist?("#{DEBUGFS}/tracing") ? "#{DEBUGFS}/tracing" : "/sys/kernel/tracing"
@@ -673,19 +676,8 @@ module RbBCC
     end
 
     def fix_syscall_fnname(name)
-      SYSCALL_PREFIXES.each do |prefix|
-        if name.start_with?(prefix)
-          real = SYSCALL_PREFIXES.find { |candidate|
-            SymbolCache.resolve_global(name.sub(prefix, candidate))
-          }
-          unless real
-            real = prefix
-          end
-
-          return name.sub(prefix, real)
-        end
-      end
-      return name
+      prefix = SYSCALL_PREFIXES.find { |candidate| name.start_with?(candidate) }
+      prefix ? get_syscall_fnname(name.delete_prefix(prefix)) : name
     end
 
     def to_uprobe_evname(prefix, path, addr, pid)
