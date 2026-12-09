@@ -1,3 +1,4 @@
+require 'set'
 require 'rbbcc/consts'
 require 'rbbcc/table'
 require 'rbbcc/symbol_cache'
@@ -11,7 +12,8 @@ module RbBCC
     "__ia32_compat_sys_",
     "__arm64_sys_",
   ]
-  TRACEFS = "/sys/kernel/debug/tracing"
+  DEBUGFS = "/sys/kernel/debug"
+  TRACEFS = File.exist?("#{DEBUGFS}/tracing") ? "#{DEBUGFS}/tracing" : "/sys/kernel/tracing"
 
   class BCC
     class << self
@@ -44,68 +46,49 @@ module RbBCC
       end
 
       def get_kprobe_functions(event_re)
-        blacklist = []
-        fns = []
-        File.open(File.expand_path("../kprobes/blacklist", TRACEFS), "rb") do |blacklist_f|
-          blacklist = blacklist_f.each_line.map { |line|
-            line.rstrip.split[1]
-          }.uniq
-        end
-        in_init_section = 0
-        in_irq_section = 0
+        blacklist = kprobe_symbols("#{DEBUGFS}/kprobes/blacklist", 1)
+        available = kprobe_symbols("#{TRACEFS}/available_filter_functions", 0)
+        pattern = /\A(?:#{event_re})\z/
+        fns = Set.new
+        init = irq = :before
         File.open("/proc/kallsyms", "rb") do |avail_file|
           avail_file.each_line do |line|
-            t, fn = line.rstrip.split[1,2]
-            # Skip all functions defined between __init_begin and
-            # __init_end
-            if in_init_section == 0
-              if fn == '__init_begin'
-                in_init_section = 1
-                next
-              elsif in_init_section == 1
-                if fn == '__init_end'
-                  in_init_section = 2
-                  next
-                end
-              end
-              # Skip all functions defined between __irqentry_text_start and
-              # __irqentry_text_end
-              if in_irq_section == 0
-                if fn == '__irqentry_text_start'
-                  in_irq_section = 1
-                  next
-                elsif in_irq_section == 1
-                  if fn == '__irqentry_text_end'
-                    in_irq_section = 2
-                    next
-                  end
-                end
-              end
-              # All functions defined as NOKPROBE_SYMBOL() start with the
-              # prefix _kbl_addr_*, blacklisting them by looking at the name
-              # allows to catch also those symbols that are defined in kernel
-              # modules.
-              if fn.start_with?('_kbl_addr_')
-                next
-              # Explicitly blacklist perf-related functions, they are all
-              # non-attachable.
-              elsif fn.start_with?('__perf') || fn.start_with?('perf_')
-                next
-              # Exclude all gcc 8's extra .cold functions
-              elsif fn =~ /^.*\.cold\.\d+$/
-                next
-              end
-              if %w(t w).include?(t.downcase) \
-                 && /#{event_re}/ =~ fn \
-                 && !blacklist.include?(fn)
-                fns << fn
-              end
+            t, fn = line.split[1, 2]
+            case fn
+            when '__init_begin'
+              init = :inside if init == :before
+              next
+            when '__init_end'
+              init = :after if init == :inside
+              next
+            when '__irqentry_text_start'
+              irq = :inside if irq == :before
+              next
+            when '__irqentry_text_end'
+              # An empty IRQ section can have its end listed before its start.
+              irq = :after
+              next
             end
+            next if init == :inside || irq == :inside
+            next unless fn && %w[t T w W].include?(t)
+            next if fn.start_with?('_kbl_addr_', '__perf', 'perf_', '__SCT__')
+            next if /\.cold(?:\.\d+)?\z/.match?(fn)
+            next unless pattern.match?(fn) && available.include?(fn) && !blacklist.include?(fn)
+
+            fns << fn
           end
         end
-        fns = fns.uniq
-        return fns.empty? ? nil : fns
+        fns.to_a unless fns.empty?
       end
+
+      def kprobe_symbols(path, column)
+        File.open(path, "rb") do |file|
+          file.each_line.to_set { |line| line.split[column] }
+        end
+      rescue Errno::EPERM
+        Set.new
+      end
+      private :kprobe_symbols
 
       def check_path_symbol(module_, symname, addr, pid)
         sym = Clib::BCCSymbol.malloc

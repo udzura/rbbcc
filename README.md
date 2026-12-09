@@ -41,6 +41,10 @@ RbBCC::BCC.new(text: code).trace_print
 
 See examples (both in rbbcc and BCC)
 
+`RbBCC::BCC.get_kprobe_functions` lists traceable functions separately.
+Its pattern must match the whole symbol name, so use `/vfs_.*/` for a prefix search.
+It returns `nil` when no functions match.
+
 ## Trying with docker
 
 [`udzura/rbbcc:${version}` is available.](https://hub.docker.com/r/udzura/rbbcc)
