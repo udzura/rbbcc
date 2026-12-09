@@ -1,3 +1,4 @@
+require 'set'
 require 'rbbcc/consts'
 require 'rbbcc/table'
 require 'rbbcc/symbol_cache'
@@ -10,8 +11,12 @@ module RbBCC
     "__x32_compat_sys_",
     "__ia32_compat_sys_",
     "__arm64_sys_",
+    "__s390x_sys_",
+    "__s390_sys_",
+    "__riscv_sys_",
   ]
-  TRACEFS = "/sys/kernel/debug/tracing"
+  DEBUGFS = "/sys/kernel/debug"
+  TRACEFS = File.exist?("#{DEBUGFS}/tracing") ? "#{DEBUGFS}/tracing" : "/sys/kernel/tracing"
 
   class BCC
     class << self
@@ -44,68 +49,49 @@ module RbBCC
       end
 
       def get_kprobe_functions(event_re)
-        blacklist = []
-        fns = []
-        File.open(File.expand_path("../kprobes/blacklist", TRACEFS), "rb") do |blacklist_f|
-          blacklist = blacklist_f.each_line.map { |line|
-            line.rstrip.split[1]
-          }.uniq
-        end
-        in_init_section = 0
-        in_irq_section = 0
+        blacklist = kprobe_symbols("#{DEBUGFS}/kprobes/blacklist", 1)
+        available = kprobe_symbols("#{TRACEFS}/available_filter_functions", 0)
+        pattern = /\A(?:#{event_re})\z/
+        fns = Set.new
+        init = irq = :before
         File.open("/proc/kallsyms", "rb") do |avail_file|
           avail_file.each_line do |line|
-            t, fn = line.rstrip.split[1,2]
-            # Skip all functions defined between __init_begin and
-            # __init_end
-            if in_init_section == 0
-              if fn == '__init_begin'
-                in_init_section = 1
-                next
-              elsif in_init_section == 1
-                if fn == '__init_end'
-                  in_init_section = 2
-                  next
-                end
-              end
-              # Skip all functions defined between __irqentry_text_start and
-              # __irqentry_text_end
-              if in_irq_section == 0
-                if fn == '__irqentry_text_start'
-                  in_irq_section = 1
-                  next
-                elsif in_irq_section == 1
-                  if fn == '__irqentry_text_end'
-                    in_irq_section = 2
-                    next
-                  end
-                end
-              end
-              # All functions defined as NOKPROBE_SYMBOL() start with the
-              # prefix _kbl_addr_*, blacklisting them by looking at the name
-              # allows to catch also those symbols that are defined in kernel
-              # modules.
-              if fn.start_with?('_kbl_addr_')
-                next
-              # Explicitly blacklist perf-related functions, they are all
-              # non-attachable.
-              elsif fn.start_with?('__perf') || fn.start_with?('perf_')
-                next
-              # Exclude all gcc 8's extra .cold functions
-              elsif fn =~ /^.*\.cold\.\d+$/
-                next
-              end
-              if %w(t w).include?(t.downcase) \
-                 && /#{event_re}/ =~ fn \
-                 && !blacklist.include?(fn)
-                fns << fn
-              end
+            t, fn = line.split[1, 2]
+            case fn
+            when '__init_begin'
+              init = :inside if init == :before
+              next
+            when '__init_end'
+              init = :after if init == :inside
+              next
+            when '__irqentry_text_start'
+              irq = :inside if irq == :before
+              next
+            when '__irqentry_text_end'
+              # An empty IRQ section can have its end listed before its start.
+              irq = :after
+              next
             end
+            next if init == :inside || irq == :inside
+            next unless fn && %w[t T w W].include?(t)
+            next if fn.start_with?('_kbl_addr_', '__perf', 'perf_', '__SCT__')
+            next if /\.cold(?:\.\d+)?\z/.match?(fn)
+            next unless pattern.match?(fn) && available.include?(fn) && !blacklist.include?(fn)
+
+            fns << fn
           end
         end
-        fns = fns.uniq
-        return fns.empty? ? nil : fns
+        fns.to_a unless fns.empty?
       end
+
+      def kprobe_symbols(path, column)
+        File.open(path, "rb") do |file|
+          file.each_line.to_set { |line| line.split[column] }
+        end
+      rescue Errno::EPERM
+        Set.new
+      end
+      private :kprobe_symbols
 
       def check_path_symbol(module_, symname, addr, pid)
         sym = Clib::BCCSymbol.malloc
@@ -242,6 +228,7 @@ module RbBCC
       @uprobe_fds = {}
       @tracepoint_fds = {}
       @raw_tracepoint_fds = {}
+      @kfunc_fds = {}
       @lsm_fds = {}
 
       if src_file
@@ -279,16 +266,21 @@ module RbBCC
       @perf_buffers = {}
       @_ringbuf_manager = nil
 
-      unless @module
+      if !@module || @module.null?
         raise "BPF module not created"
       end
 
-      trace_autoload!
+      begin
+        trace_autoload!
 
-      @usdt_contexts.each do |usdt|
-        usdt.enumerate_active_probes.each do |probe|
-          attach_uprobe(name: probe.binpath, fn_name: probe.fn_name, addr: probe.addr, pid: probe.pid)
+        @usdt_contexts.each do |usdt|
+          usdt.enumerate_active_probes.each do |probe|
+            attach_uprobe(name: probe.binpath, fn_name: probe.fn_name, addr: probe.addr, pid: probe.pid)
+          end
         end
+      rescue StandardError
+        cleanup
+        raise
       end
 
       at_exit { self.cleanup }
@@ -305,19 +297,21 @@ module RbBCC
     end
 
     def load_func(func_name, prog_type, device: nil)
-      if @funcs.keys.include?(func_name)
-        return @funcs[func_name]
-      end
+      return @funcs[func_name] if @funcs.key?(func_name)
+
+      validate_kfunc_name!(func_name) if func_name.start_with?("kfunc__", "kretfunc__")
+      start = Clib.bpf_function_start(@module, func_name)
+      raise "Unknown program #{func_name}" if !start || start.null?
 
       log_level = 0
       fd = Clib.do_bcc_func_load(@module, prog_type, func_name,
-             Clib.bpf_function_start(@module, func_name),
+             start,
              Clib.bpf_function_size(@module, func_name),
              Clib.bpf_module_license(@module),
              Clib.bpf_module_kern_version(@module),
-             log_level, nil, 0, device);
+             log_level, nil, 0, device)
       if fd < 0
-        raise SystemCallError.new(Fiddle.last_error)
+        raise SystemCallError.new("Failed to load BPF program #{func_name}", Fiddle.last_error)
       end
       fnobj = {fd: fd, name: func_name}
       @funcs[func_name] = fnobj
@@ -325,8 +319,10 @@ module RbBCC
     end
 
     def attach_tracepoint(tp: "", tp_re: "", fn_name: "")
+      parts = tp.split(':', -1)
+      raise ArgumentError, "Invalid tracepoint #{tp}" unless parts.size == 2 && parts.none?(&:empty?)
+      tp_category, tp_name = parts
       fn = load_func(fn_name, BPF::TRACEPOINT)
-      tp_category, tp_name = tp.split(':')
       fd = Clib.bpf_attach_tracepoint(fn[:fd], tp_category, tp_name)
       if fd < 0
         raise SystemCallError.new("Failed to attach BPF program #{fn_name} to tracepoint #{tp}", Fiddle.last_error)
@@ -431,7 +427,23 @@ module RbBCC
       rescue => e
         warn "Closing fd failed: #{e.inspect}. Ignore and skip"
       end
-      @tracepoint_fds.delete(tp)
+      @raw_tracepoint_fds.delete(tp)
+    end
+
+    def attach_kfunc(fn_name:)
+      attach_kernel_func("kfunc__", fn_name)
+    end
+
+    def attach_kretfunc(fn_name:)
+      attach_kernel_func("kretfunc__", fn_name)
+    end
+
+    def detach_kfunc(fn_name)
+      detach_kernel_func("kfunc__", fn_name)
+    end
+
+    def detach_kretfunc(fn_name)
+      detach_kernel_func("kretfunc__", fn_name)
     end
 
     def attach_lsm(fn_name: "")
@@ -561,12 +573,18 @@ module RbBCC
         detach_raw_tracepoint(k)
       end
 
+      @kfunc_fds.each_value { |fd| IO.for_fd(fd).close }
+      @kfunc_fds.clear
+
       @lsm_fds.each do |k, v|
         detach_lsm(k)
       end
 
+      @funcs.each_value { |fn| IO.for_fd(fn[:fd]).close }
+      @funcs.clear
       if @module
         Clib.bpf_module_destroy(@module)
+        @module = nil
       end
     end
 
@@ -643,66 +661,69 @@ module RbBCC
 
     private
     def trace_autoload!
-      (0..Clib.bpf_num_functions(@module)).each do |i|
-        func_name = ""
-        _func_name = Clib.bpf_function_name(@module, i)
-        if _func_name && !_func_name.null?
-          idx = 0
-          while _func_name[idx, 1] != "\x00"
-            idx += 1
-          end
-          _func_name.size = idx + 1
-          func_name = _func_name.to_s
-        else
-          next
-        end
+      Clib.bpf_num_functions(@module).times do |i|
+        ptr = Clib.bpf_function_name(@module, i)
+        next if !ptr || ptr.null?
+
+        func_name = ptr.to_s
         Util.debug "Found fnc: #{func_name}"
-        if func_name.start_with?("kprobe__")
-          fn = load_func(func_name, BPF::KPROBE)
-          attach_kprobe(
-            event: fix_syscall_fnname(func_name[8..-1]),
-            fn_name: fn[:name]
-          )
-        elsif func_name.start_with?("kretprobe__")
-          fn = load_func(func_name, BPF::KPROBE)
-          attach_kretprobe(
-            event: fix_syscall_fnname(func_name[11..-1]),
-            fn_name: fn[:name]
-          )
-        elsif func_name.start_with?("tracepoint__")
-          fn = load_func(func_name, BPF::TRACEPOINT)
-          tp = fn[:name].sub(/^tracepoint__/, "").sub(/__/, ":")
-          attach_tracepoint(
-            tp: tp,
-            fn_name: fn[:name]
-          )
-        elsif func_name.start_with?("raw_tracepoint__")
-          fn = load_func(func_name, BPF::RAW_TRACEPOINT)
-          tp = fn[:name].sub(/^raw_tracepoint__/, "")
-          attach_raw_tracepoint(
-            tp: tp,
-            fn_name: fn[:name]
-          )
-        elsif func_name.start_with?("lsm__")
+        prefix, separator, target = func_name.partition("__")
+        next if separator.empty?
+
+        case prefix
+        when "kprobe"
+          attach_kprobe(event: fix_syscall_fnname(target), fn_name: func_name)
+        when "kretprobe"
+          attach_kretprobe(event: fix_syscall_fnname(target), fn_name: func_name)
+        when "tracepoint"
+          attach_tracepoint(tp: target.gsub("__", ":"), fn_name: func_name)
+        when "raw_tracepoint"
+          attach_raw_tracepoint(tp: target, fn_name: func_name)
+        when "kfunc"
+          attach_kfunc(fn_name: func_name)
+        when "kretfunc"
+          attach_kretfunc(fn_name: func_name)
+        when "lsm"
           attach_lsm(fn_name: func_name)
         end
       end
     end
 
     def fix_syscall_fnname(name)
-      SYSCALL_PREFIXES.each do |prefix|
-        if name.start_with?(prefix)
-          real = SYSCALL_PREFIXES.find { |candidate|
-            SymbolCache.resolve_global(name.sub(prefix, candidate))
-          }
-          unless real
-            real = prefix
-          end
+      prefix = SYSCALL_PREFIXES.find { |candidate| name.start_with?(candidate) }
+      prefix ? get_syscall_fnname(name.delete_prefix(prefix)) : name
+    end
 
-          return name.sub(prefix, real)
-        end
+    def validate_kfunc_name!(name)
+      return unless Clib.libbcc_version_gteq?("0.28.0")
+
+      # libbcc splits at the second "__" and copies the module into char[64].
+      _, mod, target = name.split("__", 3)
+      unless mod.bytesize.between?(1, 63) && target && !target.empty? && !name.include?("\0")
+        raise ArgumentError, "Expected <kfunc|kretfunc>__<module>__<function>, got #{name.inspect}"
       end
-      return name
+    end
+
+    def attach_kernel_func(prefix, fn_name)
+      fn_name = prefix + fn_name unless fn_name.start_with?(prefix)
+      raise "#{fn_name} has been attached" if @kfunc_fds.key?(fn_name)
+
+      fn = load_func(fn_name, BPF::TRACING)
+      fd = Clib.bpf_attach_kfunc(fn[:fd])
+      if fd < 0
+        raise SystemCallError.new("Failed to attach #{fn_name}", Fiddle.last_error)
+      end
+      Util.debug "Attach: #{fn_name}"
+      @kfunc_fds[fn_name] = fd
+      self
+    end
+
+    def detach_kernel_func(prefix, fn_name)
+      fn_name = prefix + fn_name unless fn_name.start_with?(prefix)
+      raise "#{fn_name} is not attached" unless @kfunc_fds.key?(fn_name)
+
+      IO.for_fd(@kfunc_fds[fn_name]).close
+      @kfunc_fds.delete(fn_name)
     end
 
     def to_uprobe_evname(prefix, path, addr, pid)
